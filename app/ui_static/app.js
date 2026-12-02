@@ -1,4 +1,29 @@
-"use strict";
+const sourceCanvas = document.getElementById("sourceCanvas");
+const maskCanvas = document.getElementById("maskCanvas");
+const sourceContext = sourceCanvas.getContext("2d");
+const maskContext = maskCanvas.getContext("2d");
+const fileInput = document.getElementById("fileInput");
+const maskFileInput = document.getElementById("maskFileInput");
+const uploadZone = document.getElementById("uploadZone");
+const fileLabel = document.getElementById("fileLabel");
+const maskStatus = document.getElementById("maskStatus");
+const uploadMaskField = document.getElementById("uploadMaskField");
+const brushSize = document.getElementById("brushSize");
+const brushSizeValue = document.getElementById("brushSizeValue");
+const clearMaskButton = document.getElementById("clearMask");
+const previewButton = document.getElementById("previewButton");
+const repairButton = document.getElementById("repairButton");
+const errorBox = document.getElementById("errorBox");
+const emptyState = document.getElementById("emptyState");
+const resultView = document.getElementById("resultView");
+const resultImage = document.getElementById("resultImage");
+const originalImage = document.getElementById("originalImage");
+const previewImage = document.getElementById("previewImage");
+const maskPreviewImage = document.getElementById("maskPreviewImage");
+const resultDownload = document.getElementById("resultDownload");
+const configDownload = document.getElementById("configDownload");
+const statusText = document.getElementById("statusText");
+const modeRadios = Array.from(document.querySelectorAll('input[name="maskMode"]'));
 
 const $ = (id) => document.getElementById(id);
 const sourceCanvas = $("sourceCanvas");
@@ -250,11 +275,23 @@ async function requestJson(endpoint) {
   }
   return payload;
 }
-function selectResultView(compare) {
-  $("resultFigure").hidden = compare;
-  $("compareView").hidden = !compare;
-  $("resultTab").setAttribute("aria-pressed", String(!compare));
-  $("compareTab").setAttribute("aria-pressed", String(compare));
+
+function renderResult(payload) {
+  const status = payload.status || {};
+  resultImage.src = payload.result_url;
+  originalImage.src = payload.original_url;
+  previewImage.src = payload.preview_url;
+  maskPreviewImage.src = payload.mask_url;
+  resultDownload.href = payload.result_url;
+  configDownload.href = payload.config_url;
+  const details = [];
+  if (typeof status.k === "number") details.push(`K=${status.k}`);
+  if (typeof status.nfe === "number") details.push(`NFE=${status.nfe}`);
+  if (typeof status.missing_area === "number") details.push(`面积 ${(status.missing_area * 100).toFixed(1)}%`);
+  const message = status.message || "修复完成";
+  statusText.textContent = details.length ? `${message} · ${details.join(", ")}` : message;
+  emptyState.hidden = true;
+  resultView.hidden = false;
 }
 function updateComparison() {
   const value = $("compareRange").value;
@@ -262,17 +299,117 @@ function updateComparison() {
   $("compareDivider").style.left = `${value}%`;
   $("compareValue").textContent = `${value}%`;
 }
-$("resultTab").addEventListener("click", () => selectResultView(false));
-$("compareTab").addEventListener("click", () => selectResultView(true));
-$("compareRange").addEventListener("input", updateComparison);
-async function run(action) {
-  if (state.busy || state.pointer !== null || !state.hasImage) return;
-  clearError();
-  if (state.mode === "upload" && !state.hasMask) return showError("请先上传黑白掩码。");
-  if (state.area === 1) return showError("请保留一部分原图，不能修复整张全部遮挡的图片。");
-  if (action === "repair" && !$("seedInput").checkValidity()) {
-    showError("随机种子应为 0 到 4294967295 的整数。");
-    $("seedInput").focus();
+
+fileInput.addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  if (file) {
+    loadSourceFile(file);
+  }
+});
+
+maskFileInput.addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  if (file) {
+    loadMaskFile(file);
+  }
+});
+
+["dragenter", "dragover"].forEach((eventName) => {
+  uploadZone.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    uploadZone.classList.add("is-dragging");
+  });
+});
+
+["dragleave", "drop"].forEach((eventName) => {
+  uploadZone.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    uploadZone.classList.remove("is-dragging");
+  });
+});
+
+uploadZone.addEventListener("drop", (event) => {
+  const file = event.dataTransfer.files && event.dataTransfer.files[0];
+  if (file) {
+    loadSourceFile(file);
+  }
+});
+
+modeRadios.forEach((radio) => {
+  radio.addEventListener("change", () => {
+    if (radio.checked) {
+      setMode(radio.value);
+    }
+  });
+});
+
+brushSize.addEventListener("input", () => {
+  state.brushSize = Number(brushSize.value);
+  brushSizeValue.textContent = brushSize.value;
+});
+
+clearMaskButton.addEventListener("click", clearMask);
+
+maskCanvas.addEventListener("pointerdown", (event) => {
+  if (!state.hasImage || state.mode !== "brush") {
+    return;
+  }
+  event.preventDefault();
+  state.drawing = true;
+  state.lastPoint = pointerPosition(event);
+  maskCanvas.setPointerCapture(event.pointerId);
+  paintDot(state.lastPoint);
+});
+
+maskCanvas.addEventListener("pointermove", (event) => {
+  if (!state.drawing) {
+    return;
+  }
+  event.preventDefault();
+  const point = pointerPosition(event);
+  paintSegment(state.lastPoint, point);
+  state.lastPoint = point;
+});
+
+function stopDrawing(event) {
+  if (!state.drawing) {
+    return;
+  }
+  state.drawing = false;
+  state.lastPoint = null;
+  if (event.pointerId !== undefined && maskCanvas.hasPointerCapture(event.pointerId)) {
+    maskCanvas.releasePointerCapture(event.pointerId);
+  }
+  updateMaskStatus();
+}
+
+maskCanvas.addEventListener("pointerup", stopDrawing);
+maskCanvas.addEventListener("pointercancel", stopDrawing);
+maskCanvas.addEventListener("lostpointercapture", stopDrawing);
+
+previewButton.addEventListener("click", async () => {
+  if (!validateRequest()) {
+    return;
+  }
+  setBusy(true, "生成预览中…");
+  try {
+    const payload = await requestJson("/api/preview", await buildForm());
+    originalImage.src = payload.original_data;
+    previewImage.src = payload.preview_data;
+    maskPreviewImage.src = payload.mask_data;
+    resultImage.removeAttribute("src");
+    emptyState.hidden = true;
+    resultView.hidden = false;
+    statusText.textContent = "预览效果";
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    setBusy(false);
+  }
+});
+
+repairButton.addEventListener("click", async () => {
+  if (!validateRequest()) {
     return;
   }
   if (action === "repair") invalidateResult();
